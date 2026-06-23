@@ -27,14 +27,96 @@ int xlsx_get_xlsx_errno(void) {
 }
 
 /*
+* summary:
+*   Builds "<deployment_path><rel_path>" and parses that XML file into *doc*.
+*   Replaces the per-call _alloca()/VLA pattern (a single heap allocation, freed
+*   before returning, works the same on every compiler/OS).
+* returns:
+*   -  1: success.
+*   -  0: parse failure or file not present (sxmlc already freed *doc* in that case).
+*   - -1: the path buffer couldn't be allocated (caller should map to OUT_OF_MEMORY).
+*/
+static int parse_xml_from_deployment(const char *deployment_path, const char *rel_path, XMLDoc *doc)
+{
+  XMLDoc_init(doc);
+  size_t len = strlen(deployment_path) + strlen(rel_path);
+  char *path = malloc(len + 1);
+  if(!path)
+    return -1;
+  strcpy(path, deployment_path);
+  strcat(path, rel_path);
+  path[len] = '\0';
+  int ok = XMLDoc_parse_file_DOM(path, doc);
+  free(path);
+  return ok ? 1 : 0;
+}
+
+/*
+* summary:
+*   Reads *entry_name* straight out of the already-opened zip archive into memory and
+*   parses it as XML, so no temporary file ever hits the disk. Uses zip_entry_read(),
+*   which allocates the (uncompressed) buffer for us in a single call; that buffer is
+*   then copied into a NUL-terminated string because sxmlc requires a C string and
+*   zip_entry_read() does not guarantee a trailing '\0'.
+*   (zip_entry_read() is preferred over zip_entry_noallocread() here: the latter would
+*   force a prior zip_entry_size() call plus a manual malloc, and we would still need the
+*   extra +1 NUL-terminated copy for sxmlc, so it brings no real benefit in this case.)
+* returns:
+*   -  1: success.
+*   -  0: entry absent or parse failure.
+*   - -1: zip read error or out of memory.
+*/
+static int parse_xml_from_zip(struct zip_t *zip, const char *entry_name, XMLDoc *doc)
+{
+  XMLDoc_init(doc);
+
+  if(zip_entry_open(zip, entry_name) != 0)
+    return 0; // entry absent (e.g. sharedStrings.xml legitimately missing when there are no strings)
+
+  void *buf = NULL;
+  size_t bufsize = 0;
+  ssize_t n = zip_entry_read(zip, &buf, &bufsize); // allocates *buf
+  zip_entry_close(zip);
+  if(n < 0 || !buf) {
+    free(buf);
+    return -1;
+  }
+
+  // sxmlc needs a NUL-terminated string; zip_entry_read() does not guarantee one
+  char *xml = malloc((size_t)n + 1);
+  if(!xml) {
+    free(buf);
+    return -1;
+  }
+  memcpy(xml, buf, (size_t)n);
+  xml[n] = '\0';
+  free(buf);
+
+  // *entry_name* is only used by sxmlc for the root document name / error reporting
+  int ok = XMLDoc_parse_buffer_DOM_text_as_nodes(xml, entry_name, doc, 0);
+  free(xml);
+  return ok ? 1 : 0;
+}
+
+/*
 * params:
 *   - src: source XLSX.
 *   - xlsx: handler. It will be written with data gathered after deploying the XLSX.
 * returns:
 *   - 1: everything went OK.
 *   - 0: the process FAILED. Compare xlsx_errno against enum xlsx_open_errno to know why.
+* notes:
+*   - Equivalent to xlsx_open_ex(src, xlsx, 0): deploys the XLSX to a temporary folder.
 */
 int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
+{
+  return xlsx_open_ex(src, xlsx, 0);
+}
+
+/*
+* See header for documentation.
+*/
+int xlsx_open_ex(const char *src, xlsx_workbook_t *xlsx, int in_memory)
 {
   xlsx_errno = 0;
 
@@ -47,6 +129,11 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
 
   init_xlsx_workbook_t_struct(xlsx);
 
+  // ---- in-memory mode: open the archive and read entries from RAM, no temp file ----
+  if(in_memory)
+    return xlsx_open_in_memory(src, xlsx);
+  // ---- file mode (legacy): deploy the XLSX to a temporary folder ----
+
   // build the temporary path where the excel will be deployed (fallback to /tmp if env var not defined)
   const char *temp_path = getenv(ENVIRONMENT_VARIABLE_TEMP) ? getenv(ENVIRONMENT_VARIABLE_TEMP) : "/tmp";
 #if !(WINDOWS)
@@ -55,6 +142,10 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
 #endif
   // non-Windows users use mkdtemp() procedure
   const char *temp_folder = WINDOWS ? tmpnam(NULL) : "/XXXXXX";
+#if WINDOWS
+  if ((temp_folder[0]!='\0') && (temp_folder[1]==':') && (temp_folder[2]=='\\'))
+      temp_path="";
+#endif
   int deployed_xlsx_path_len = (int)strlen(temp_path) + (int)strlen(temp_folder);
   char *deployed_xlsx_path = malloc(sizeof(char) * (deployed_xlsx_path_len + 1));
   if(!deployed_xlsx_path) {
@@ -95,33 +186,24 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
     xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
     return 0; // FAIL
   }
-  XMLDoc_init(xlsx->shared_strings_xml);
-#if defined(_MSC_VER)
-  char *path_to_shared_strings_xml = (char*)_alloca(strlen(deployed_xlsx_path) + strlen(REL_PATH_TO_SHARED_STRINGS) + 1);
-#else
-  char path_to_shared_strings_xml[strlen(deployed_xlsx_path) + strlen(REL_PATH_TO_SHARED_STRINGS) + 1];
-#endif
-  strcpy(path_to_shared_strings_xml, deployed_xlsx_path);
-  strcat(path_to_shared_strings_xml, REL_PATH_TO_SHARED_STRINGS);
-  // next function returns false if something went wrong in the parsing OR if the file doesn't exist, which may happen
-  // when the XLSX has no strings
-  if(!XMLDoc_parse_file_DOM(path_to_shared_strings_xml, xlsx->shared_strings_xml)) {
-    // if prev function fails, it calls XMLDoc_free(), so no need to call it again
+  // returns 0 if the parsing failed OR the file doesn't exist, which may happen when the XLSX has no strings
+  int shared_strings_rc =
+    parse_xml_from_deployment(deployed_xlsx_path, REL_PATH_TO_SHARED_STRINGS, xlsx->shared_strings_xml);
+  if(shared_strings_rc == -1) {
+    free(xlsx->shared_strings_xml);
+    xlsx->shared_strings_xml = NULL;
+    xlsx_close(xlsx);
+    xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
+    return 0; // FAIL
+  } else if(shared_strings_rc == 0) {
+    // sxmlc already freed the XMLDoc on parse failure; absent file is also fine
     free(xlsx->shared_strings_xml);
     xlsx->shared_strings_xml = NULL;
   }
 
   // load and parse a bit of styles.xml
   XMLDoc styles_xml;
-  XMLDoc_init(&styles_xml);
-#if defined(_MSC_VER)
-  char *path_to_styles_xml = (char*)_alloca(strlen(deployed_xlsx_path) + strlen(REL_PATH_TO_STYLES) + 1);
-#else
-  char path_to_styles_xml[strlen(deployed_xlsx_path) + strlen(REL_PATH_TO_STYLES) + 1];
-#endif
-  strcpy(path_to_styles_xml, deployed_xlsx_path);
-  strcat(path_to_styles_xml, REL_PATH_TO_STYLES);
-  if(!(XMLDoc_parse_file_DOM(path_to_styles_xml, &styles_xml))) {
+  if(parse_xml_from_deployment(deployed_xlsx_path, REL_PATH_TO_STYLES, &styles_xml) != 1) {
     xlsx_close(xlsx);
     if(xlsx_print_err_messages)
       fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", REL_PATH_TO_STYLES);
@@ -130,18 +212,112 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
     return 0; // FAIL
   }
 
+  // look for all sheets on the workbook and partially initialize the sheets members
+  XMLDoc workbook_xml;
+  if(parse_xml_from_deployment(deployed_xlsx_path, REL_PATH_TO_WORKBOOK, &workbook_xml) != 1) {
+    xlsx_close(xlsx);
+    if(xlsx_print_err_messages)
+      fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", REL_PATH_TO_WORKBOOK);
+    xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
+    XMLDoc_free(&workbook_xml);
+    XMLDoc_free(&styles_xml);
+    return 0; // FAIL
+  }
+
+  // shared processing: extract styles and sheet metadata from the two parsed XMLDocs.
+  // This frees both XMLDocs (and, on failure, calls xlsx_close()).
+  return process_styles_and_sheets(xlsx, &styles_xml, &workbook_xml);
+}
+
+/*
+* summary:
+*   Opens the XLSX archive and reads styles.xml, sharedStrings.xml and workbook.xml straight
+*   from memory (no temporary folder/file). The zip archive is kept open in xlsx->zip_archive
+*   so individual worksheets can be read on demand in parse_sheet().
+* returns:
+*   - 1: success.
+*   - 0: failure (xlsx_errno is set).
+*/
+static int xlsx_open_in_memory(const char *src, xlsx_workbook_t *xlsx)
+{
+  struct zip_t *zip = zip_open(src, 0, 'r');
+  if(!zip) {
+    if(xlsx_print_err_messages)
+      fprintf(stderr, "XLSX_C ERROR: \"%s\" couldn't be opened.\n", src);
+    xlsx_errno = XLSX_OPEN_ERRNO_CANT_DEPLOY_FILE;
+    return 0; // FAIL
+  }
+  xlsx->zip_archive = zip;
+
+  // load sharedStrings.xml (may legitimately be absent)
+  if(!(xlsx->shared_strings_xml = malloc(sizeof(XMLDoc)))) {
+    xlsx_close(xlsx);
+    xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
+    return 0; // FAIL
+  }
+  int shared_strings_rc = parse_xml_from_zip(zip, ZIP_ENTRY_SHARED_STRINGS, xlsx->shared_strings_xml);
+  if(shared_strings_rc == -1) {
+    free(xlsx->shared_strings_xml);
+    xlsx->shared_strings_xml = NULL;
+    xlsx_close(xlsx);
+    xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
+    return 0; // FAIL
+  } else if(shared_strings_rc == 0) {
+    free(xlsx->shared_strings_xml);
+    xlsx->shared_strings_xml = NULL;
+  }
+
+  // load styles.xml
+  XMLDoc styles_xml;
+  if(parse_xml_from_zip(zip, ZIP_ENTRY_STYLES, &styles_xml) != 1) {
+    xlsx_close(xlsx);
+    if(xlsx_print_err_messages)
+      fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", ZIP_ENTRY_STYLES);
+    xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
+    XMLDoc_free(&styles_xml);
+    return 0; // FAIL
+  }
+
+  // load workbook.xml
+  XMLDoc workbook_xml;
+  if(parse_xml_from_zip(zip, ZIP_ENTRY_WORKBOOK, &workbook_xml) != 1) {
+    xlsx_close(xlsx);
+    if(xlsx_print_err_messages)
+      fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", ZIP_ENTRY_WORKBOOK);
+    xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
+    XMLDoc_free(&workbook_xml);
+    XMLDoc_free(&styles_xml);
+    return 0; // FAIL
+  }
+
+  return process_styles_and_sheets(xlsx, &styles_xml, &workbook_xml);
+}
+
+/*
+* summary:
+*   Shared back-end of xlsx_open_ex()/xlsx_open_in_memory(): given the already-parsed
+*   styles.xml and workbook.xml documents, fills xlsx->styles and the sheet metadata.
+*   Always frees *styles_xml* and *workbook_xml* before returning; on failure it also
+*   calls xlsx_close() and sets xlsx_errno.
+* returns:
+*   - 1: success.
+*   - 0: failure.
+*/
+static int process_styles_and_sheets(xlsx_workbook_t *xlsx, XMLDoc *styles_xml, XMLDoc *workbook_xml)
+{
   // start the search for cellXfs
   XMLSearch search_engine;
   XMLSearch_init(&search_engine);
   XMLSearch_search_set_tag(&search_engine, STYLES_CELLXFS_TAG);
   // from the root tag
-  XMLNode *cell_xfs_node = XMLSearch_next(styles_xml.nodes[styles_xml.i_root], &search_engine);
+  XMLNode *cell_xfs_node = XMLSearch_next(styles_xml->nodes[styles_xml->i_root], &search_engine);
   if(!cell_xfs_node) {
     xlsx_close(xlsx);
     fprintf(stderr, "XLSX_C ERROR: \"%s\" node can't be found on \"%s\".\n", STYLES_CELLXFS_TAG, REL_PATH_TO_STYLES);
     xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
     XMLSearch_free(&search_engine, false);
-    XMLDoc_free(&styles_xml);
+    XMLDoc_free(styles_xml);
+    XMLDoc_free(workbook_xml);
     return 0; // FAIL
   }
 
@@ -151,7 +327,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
     xlsx_close(xlsx);
     xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
     XMLSearch_free(&search_engine, false);
-    XMLDoc_free(&styles_xml);
+    XMLDoc_free(styles_xml);
+    XMLDoc_free(workbook_xml);
     return 0; // FAIL
   }
 
@@ -166,7 +343,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
       xlsx_close(xlsx);
       xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
       XMLSearch_free(&search_engine, false);
-      XMLDoc_free(&styles_xml);
+      XMLDoc_free(styles_xml);
+      XMLDoc_free(workbook_xml);
       return 0; // FAIL
     }
     // zero initialize all its fields that need memory allocation
@@ -187,7 +365,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
                 STYLES_NUMFMTID_ATTR_NAME, STYLES_CELLXFS_TAG, REL_PATH_TO_STYLES);
       xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
       XMLSearch_free(&search_engine, false);
-      XMLDoc_free(&styles_xml);
+      XMLDoc_free(styles_xml);
+      XMLDoc_free(workbook_xml);
       return 0; // FAIL
     }
     // once *xf_node_numfmtid_value* was found, see if it points to the predefined ones,
@@ -205,14 +384,15 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
       XMLSearch_init(&search_engine);
       XMLSearch_search_set_tag(&search_engine, STYLES_NUMFMT_TAG);
       XMLSearch_search_add_attribute(&search_engine, STYLES_NUMFMTID_ATTR_NAME, xf_node_numfmtid_value, true);
-      if(!(num_fmt_node = XMLSearch_next(styles_xml.nodes[styles_xml.i_root], &search_engine))) {
+      if(!(num_fmt_node = XMLSearch_next(styles_xml->nodes[styles_xml->i_root], &search_engine))) {
         xlsx_close(xlsx);
         if(xlsx_print_err_messages)
           fprintf(stderr, "XLSX_C ERROR: There's no \"%s\" with \"%s\" equal to \"%s\" in \"%s\".\n",
                   STYLES_NUMFMT_TAG, STYLES_NUMFMTID_ATTR_NAME, xf_node_numfmtid_value, REL_PATH_TO_STYLES);
         xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
         XMLSearch_free(&search_engine, false);
-        XMLDoc_free(&styles_xml);
+        XMLDoc_free(styles_xml);
+        XMLDoc_free(workbook_xml);
         return 0; // FAIL
       }
       for(attr_index = (num_fmt_node->n_attributes - 1); attr_index >= 0; --attr_index) {
@@ -222,7 +402,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
             xlsx_close(xlsx);
             xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
             XMLSearch_free(&search_engine, false);
-            XMLDoc_free(&styles_xml);
+            XMLDoc_free(styles_xml);
+            XMLDoc_free(workbook_xml);
             return 0; // FAIL
           }
           strcpy(xlsx->styles[xf_index]->format_code, num_fmt_node->attributes[attr_index].value);
@@ -239,38 +420,20 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
                   STYLES_FORMATCODE_ATTR_NAME, STYLES_NUMFMT_TAG, REL_PATH_TO_STYLES);
         xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
         XMLSearch_free(&search_engine, false);
-        XMLDoc_free(&styles_xml);
+        XMLDoc_free(styles_xml);
+        XMLDoc_free(workbook_xml);
         return 0; // FAIL
       }
       XMLSearch_free(&search_engine, false);
     }
   }
 
-  // look for all sheets on the workbook and partially initialize the sheets members
-  XMLDoc workbook_xml;
-  XMLDoc_init(&workbook_xml);
-#if defined(_MSC_VER)
-  char *path_to_workbook_xml = (char*)_alloca(strlen(deployed_xlsx_path) + strlen(REL_PATH_TO_WORKBOOK) + 1);
-#else
-  char path_to_workbook_xml[strlen(deployed_xlsx_path) + strlen(REL_PATH_TO_WORKBOOK) + 1];
-#endif
-  strcpy(path_to_workbook_xml, deployed_xlsx_path);
-  strcat(path_to_workbook_xml, REL_PATH_TO_WORKBOOK);
-  if(!(XMLDoc_parse_file_DOM(path_to_workbook_xml, &workbook_xml))) {
-    xlsx_close(xlsx);
-    if(xlsx_print_err_messages)
-      fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", REL_PATH_TO_WORKBOOK);
-    xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
-    XMLDoc_free(&workbook_xml);
-    XMLDoc_free(&styles_xml);
-    return 0; // FAIL
-  }
   // look for sheet elements
   XMLSearch_free(&search_engine, false);
   XMLSearch_init(&search_engine);
   XMLSearch_search_set_tag(&search_engine, WORKBOOK_SHEETS_TAG);
   // from the root tag
-  XMLNode *sheets_node = XMLSearch_next(workbook_xml.nodes[workbook_xml.i_root], &search_engine);
+  XMLNode *sheets_node = XMLSearch_next(workbook_xml->nodes[workbook_xml->i_root], &search_engine);
   if(!sheets_node) {
     xlsx_close(xlsx);
     if(xlsx_print_err_messages)
@@ -278,8 +441,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
               WORKBOOK_SHEETS_TAG, REL_PATH_TO_WORKBOOK);
     xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
     XMLSearch_free(&search_engine, false);
-    XMLDoc_free(&workbook_xml);
-    XMLDoc_free(&styles_xml);
+    XMLDoc_free(workbook_xml);
+    XMLDoc_free(styles_xml);
     return 0; // FAIL
   }
 
@@ -288,8 +451,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
     xlsx_close(xlsx);
     xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
     XMLSearch_free(&search_engine, false);
-    XMLDoc_free(&workbook_xml);
-    XMLDoc_free(&styles_xml);
+    XMLDoc_free(workbook_xml);
+    XMLDoc_free(styles_xml);
     return 0; // FAIL
   }
 
@@ -299,8 +462,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
       xlsx_close(xlsx);
       xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
       XMLSearch_free(&search_engine, false);
-      XMLDoc_free(&workbook_xml);
-      XMLDoc_free(&styles_xml);
+      XMLDoc_free(workbook_xml);
+      XMLDoc_free(styles_xml);
       return 0; // FAIL
     }
     // initialize all members of this *xlsx_sheet_t* struct
@@ -313,7 +476,8 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
           xlsx_close(xlsx);
           xlsx_errno = XLSX_OPEN_ERRNO_OUT_OF_MEMORY;
           XMLSearch_free(&search_engine, false);
-          XMLDoc_free(&workbook_xml);
+          XMLDoc_free(workbook_xml);
+          XMLDoc_free(styles_xml);
           return 0; // FAIL
         }
         strcpy(xlsx->sheets[sheet_index]->name, sheets_node->children[sheet_index]->attributes[attr_index].value);
@@ -327,15 +491,15 @@ int xlsx_open(const char *src, xlsx_workbook_t *xlsx)
                 WORKBOOK_NAME_ATTR_NAME, WORKBOOK_SHEETS_TAG, REL_PATH_TO_WORKBOOK);
       xlsx_errno = XLSX_OPEN_ERRNO_XML_PARSING_ERROR;
       XMLSearch_free(&search_engine, false);
-      XMLDoc_free(&workbook_xml);
-      XMLDoc_free(&styles_xml);
+      XMLDoc_free(workbook_xml);
+      XMLDoc_free(styles_xml);
       return 0; // FAIL
     }
   }
 
   XMLSearch_free(&search_engine, false);
-  XMLDoc_free(&workbook_xml);
-  XMLDoc_free(&styles_xml);
+  XMLDoc_free(workbook_xml);
+  XMLDoc_free(styles_xml);
   return 1;
 }
 
@@ -668,6 +832,12 @@ int xlsx_close(xlsx_workbook_t *deployed_xlsx)
     deployed_xlsx->deployment_path = NULL;
   }
 
+  // in-memory mode: close the archive that was kept open to read worksheets on demand
+  if(deployed_xlsx->zip_archive) {
+    zip_close(deployed_xlsx->zip_archive);
+    deployed_xlsx->zip_archive = NULL;
+  }
+
   return xlsx_delete_folder_res;
 }
 
@@ -677,6 +847,7 @@ int xlsx_close(xlsx_workbook_t *deployed_xlsx)
 
 static void init_xlsx_workbook_t_struct(xlsx_workbook_t *xlsx) {
   xlsx->deployment_path = NULL;
+  xlsx->zip_archive = NULL;
   xlsx->shared_strings_xml = NULL;
   xlsx->n_styles = 0;
   xlsx->styles = NULL;
@@ -872,23 +1043,43 @@ static int parse_sheet(int sheet_number, xlsx_sheet_t * sheet) {
     return 0; // FAIL
   }
 
-  XMLDoc_init(sheet_xml);
   char sheet_number_as_string[12]; // an int can't occupy more than 11 chars
   sprintf(sheet_number_as_string, "%d", sheet_number);
-  char path_to_sheet[260];
-  strcpy(path_to_sheet, sheet->xlsx->deployment_path);
-  strcat(path_to_sheet, REL_PATH_TO_WORKSHEETS);
-  strcat(path_to_sheet, "sheet");
-  strcat(path_to_sheet, sheet_number_as_string);
-  strcat(path_to_sheet, ".xml");
 
-  if(!(XMLDoc_parse_file_DOM(path_to_sheet, sheet_xml))) {
-    XMLDoc_free(sheet_xml);
-    free(sheet_xml);
-    if(xlsx_print_err_messages)
-      fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", path_to_sheet);
-    xlsx_errno = XLSX_LOAD_SHEET_ERRNO_XML_PARSING_ERROR;
-    return 0; // FAIL
+  int parse_rc;
+  if(sheet->xlsx->zip_archive) {
+    // in-memory mode: read "xl/worksheets/sheetN.xml" straight from the archive
+    char zip_entry[64];
+    strcpy(zip_entry, ZIP_ENTRY_WORKSHEETS_PREFIX);
+    strcat(zip_entry, sheet_number_as_string);
+    strcat(zip_entry, ".xml");
+    parse_rc = parse_xml_from_zip(sheet->xlsx->zip_archive, zip_entry, sheet_xml);
+    if(parse_rc != 1) {
+      XMLDoc_free(sheet_xml);
+      free(sheet_xml);
+      if(xlsx_print_err_messages)
+        fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", zip_entry);
+      xlsx_errno = (parse_rc == -1) ? XLSX_LOAD_SHEET_ERRNO_OUT_OF_MEMORY : XLSX_LOAD_SHEET_ERRNO_XML_PARSING_ERROR;
+      return 0; // FAIL
+    }
+  } else {
+    // file mode: parse the deployed worksheet file
+    XMLDoc_init(sheet_xml);
+    char path_to_sheet[260];
+    strcpy(path_to_sheet, sheet->xlsx->deployment_path);
+    strcat(path_to_sheet, REL_PATH_TO_WORKSHEETS);
+    strcat(path_to_sheet, "sheet");
+    strcat(path_to_sheet, sheet_number_as_string);
+    strcat(path_to_sheet, ".xml");
+
+    if(!(XMLDoc_parse_file_DOM(path_to_sheet, sheet_xml))) {
+      XMLDoc_free(sheet_xml);
+      free(sheet_xml);
+      if(xlsx_print_err_messages)
+        fprintf(stderr, "XLSX_C ERROR: \"%s\" can't be parsed or doesn't exist.\n", path_to_sheet);
+      xlsx_errno = XLSX_LOAD_SHEET_ERRNO_XML_PARSING_ERROR;
+      return 0; // FAIL
+    }
   }
 
   // initialize references_to_rows_ll
@@ -912,13 +1103,22 @@ static int parse_sheet(int sheet_number, xlsx_sheet_t * sheet) {
     int row_node_index, attr_index;
     XMLNode *row;
     for(row_node_index = sheet_data_node->n_children - 1; row_node_index >= 0; --row_node_index) {
+      XMLNode *node_found;
       row = sheet_data_node->children[row_node_index];
       // check out if it has content (seek inside a <v> with content)
       XMLSearch_free(&search_engine, false);
       XMLSearch_init(&search_engine);
       XMLSearch_search_set_tag(&search_engine, SHEET_VALUE_TAG);
       XMLSearch_search_set_text(&search_engine, "*?*");
-      if(XMLSearch_next(row, &search_engine)) {
+      node_found = XMLSearch_next(row, &search_engine);
+      if (!node_found) {
+        XMLSearch_free(&search_engine, false);
+        XMLSearch_init(&search_engine);
+        XMLSearch_search_set_tag(&search_engine, SHEET_TYPE_ATTR_NAME);
+        XMLSearch_search_set_text(&search_engine, "*?*");
+        node_found = XMLSearch_next(row, &search_engine);
+      }
+      if(node_found) {
         for(attr_index = 0; attr_index < row->n_attributes; ++attr_index) {
           if(strcmp(row->attributes[attr_index].name, SHEET_ROW_ATTR_NAME) == 0) {
             sheet->last_row = (int)strtol(row->attributes[attr_index].value, NULL, 10);
@@ -1014,6 +1214,26 @@ static XMLNode * find_cell_node(XMLNode *row, const char *cell) {
   return NULL;
 }
 
+/*
+* summary:
+*   Get text from cell, with or without <is> tag
+* params:
+*   cell: XMLNode * returned by a call to find_cell_node().
+* returns:
+*   text of the cell: if found.
+*   NULL: if not found.
+*/
+static char *get_cell_text(XMLNode *cell)
+{
+  if (cell->n_children == 0)
+    return NULL;
+  if (cell->children[cell->n_children - 1]->text!=NULL)
+    return cell->children[cell->n_children - 1]->text;
+  if ((cell->children[cell->n_children - 1]->n_children > 0) && (cell->children[cell->n_children - 1]->tag != NULL) &&
+      (strcmp(cell->children[cell->n_children - 1]->tag, SHEET_INLINESTR_TAG) == 0))
+    return cell->children[cell->n_children - 1]->children[cell->children[cell->n_children - 1]->n_children - 1]->text;
+  return NULL;
+}
 
 /*
 * summary:
@@ -1029,26 +1249,49 @@ static XMLNode * find_cell_node(XMLNode *row, const char *cell) {
 *     - if style != NULL, inspect style.related_category to see what it is
 */
 static void interpret_cell_node(XMLNode *cell, xlsx_sheet_t *sheet, xlsx_cell_t * cell_data_holder) {
+  // Apache POI set "r", then "t" and "s" attributes, but other XLSX generators set first "r", "s" then "t"
+  int pos_attr_sheet_type, pos_attr_sheet_style;
+  for(pos_attr_sheet_type = 0; pos_attr_sheet_type < cell->n_attributes;
+         ++pos_attr_sheet_type) {
+    if (strcmp(cell->attributes[pos_attr_sheet_type].name, SHEET_TYPE_ATTR_NAME) == 0)
+      break;
+  }
+  for(pos_attr_sheet_style = 0; pos_attr_sheet_style < cell->n_attributes;
+         ++pos_attr_sheet_style) {
+    if (strcmp(cell->attributes[pos_attr_sheet_style].name, SHEET_STYLE_ATTR_NAME) == 0)
+      break;
+  }
 
   // check if has "t"
-  if(strcmp(cell->attributes[cell->n_attributes - 1].name, SHEET_TYPE_ATTR_NAME) == 0) {
+  if(pos_attr_sheet_type != cell->n_attributes) {
 
     // is some kind of text
     cell_data_holder->value_type = XLSX_POINTER_TO_CHAR;
     // check which one
-    if(strcmp(cell->attributes[cell->n_attributes - 1].value, "s") == 0) {
+    if(strcmp(cell->attributes[pos_attr_sheet_type].value, "s") == 0) {
       // it's a shared string
-      int shared_strings_index = (int)strtol(cell->children[cell->n_children - 1]->text, NULL, 10);
+      int shared_strings_index = (int)strtol(get_cell_text(cell), NULL, 10);
       cell_data_holder->value.pointer_to_char_value = \
         sheet->xlsx->shared_strings_xml->nodes[1]->children[shared_strings_index]->children[0]->text;
       // it could have some associated style (i.e.: see sample.xlsx cell E21)
-      if(strcmp(cell->attributes[cell->n_attributes - 2].name, SHEET_STYLE_ATTR_NAME) == 0) {
-        int style_index = (int)strtol(cell->attributes[cell->n_attributes - 2].value, NULL, 10);
+      if (pos_attr_sheet_style != cell->n_attributes) {
+        int style_index = (int)strtol(cell->attributes[pos_attr_sheet_style].value, NULL, 10);
         cell_data_holder->style = sheet->xlsx->styles[style_index];
       }
+    } else if(strcmp(cell->attributes[pos_attr_sheet_type].value, "inlineStr") == 0) {
+      cell_data_holder->value.pointer_to_char_value = get_cell_text(cell);
     } else {
-      // it's an inlineStr or an error. An error doesn't have style associated.
-      cell_data_holder->value.pointer_to_char_value = cell->children[cell->n_children - 1]->text;
+      // it's an inlineStr or an error. An error doesn't have style associated, EXCEPT for xlsx from apache POI !
+
+      if(pos_attr_sheet_style != cell->n_attributes) {
+        // could be a complex type
+        int style_index = (int)strtol(cell->attributes[pos_attr_sheet_style].value, NULL, 10);
+        cell_data_holder->style = sheet->xlsx->styles[style_index];
+        // save the value where it should be
+        set_cell_data_values_for_number(get_cell_text(cell), cell_data_holder);
+      } else {
+        cell_data_holder->value.pointer_to_char_value = get_cell_text(cell);
+      }
     }
 
   } else if(cell->n_children == 0) {
@@ -1059,13 +1302,13 @@ static void interpret_cell_node(XMLNode *cell, xlsx_sheet_t *sheet, xlsx_cell_t 
   } else {
 
     // it's not a string, check if has value
-    const char *cell_text = cell->children[cell->n_children - 1]->text;
+    const char *cell_text = get_cell_text(cell);
     if(cell_text) {
       // check if it's a plain number or could be a complex type
-      if(strcmp(cell->attributes[cell->n_attributes - 1].name, SHEET_STYLE_ATTR_NAME) == 0) {
+      if(pos_attr_sheet_style != cell->n_attributes) {
 
         // could be a complex type
-        int style_index = (int)strtol(cell->attributes[cell->n_attributes - 1].value, NULL, 10);
+        int style_index = (int)strtol(cell->attributes[pos_attr_sheet_style].value, NULL, 10);
         cell_data_holder->style = sheet->xlsx->styles[style_index];
         // save the value where it should be
         set_cell_data_values_for_number(cell_text, cell_data_holder);
